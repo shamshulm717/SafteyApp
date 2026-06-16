@@ -1,36 +1,130 @@
-# This is a basic workflow to help you get started with Actions
+name: iOS TestFlight Deploy
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    branches: [ main ]
 
-  # Allows you to run this workflow manually from the Actions tab
-  workflow_dispatch:
-
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
-    runs-on: ubuntu-latest
+    runs-on: macos-26
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+    - uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '9.0.x'
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
-        run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+    - name: Install MAUI workloads
+      run: dotnet workload install maui-ios
+
+    - name: Select stable Xcode
+      run: |
+        echo "Available Xcode versions:"
+        ls -d /Applications/Xcode*.app
+
+        # Find highest stable, self-contained Xcode (not symlink stubs)
+        is_self_contained() {
+          local app="$1"
+          local dev="$app/Contents/Developer"
+          local actool="$dev/usr/bin/actool"
+          local macos_sdk="$dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+
+          [ -x "$actool" ] || return 1
+          local real_actool
+          real_actool=$(readlink -f "$actool" 2>/dev/null || realpath "$actool" 2>/dev/null)
+          [[ "$real_actool" == "$app"* ]] || return 1
+
+          [ -d "$macos_sdk" ] || return 1
+          local real_sdk
+          real_sdk=$(readlink -f "$macos_sdk" 2>/dev/null || realpath "$macos_sdk" 2>/dev/null)
+          [[ "$real_sdk" == "$app"* ]] || return 1
+        }
+
+        XCODE_PATH=""
+        for candidate in $(ls -d /Applications/Xcode_*.app 2>/dev/null \
+            | grep -v beta | grep -v rc | sort -V -r); do
+          echo "Testing $candidate ..."
+          if is_self_contained "$candidate"; then
+            echo "  PASSED"
+            XCODE_PATH="$candidate"
+            break
+          else
+            echo "  FAILED (symlink stub)"
+          fi
+        done
+
+        if [ -z "$XCODE_PATH" ]; then
+          echo "ERROR: no stable self-contained Xcode found" && exit 1
+        fi
+
+        echo "Selecting: $XCODE_PATH"
+        sudo xcode-select -s "$XCODE_PATH"
+        sudo xcodebuild -runFirstLaunch
+        xcodebuild -version
+
+        echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> "$GITHUB_ENV"
+        echo "XCODE_PATH=$XCODE_PATH" >> "$GITHUB_ENV"
+
+    - name: Validate Xcode toolchain
+      run: |
+        echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+        echo "xcode-select -p: $(xcode-select -p)"
+        echo "actool: $(xcrun --find actool)"
+        echo "MacOSX SDK: $(xcrun --show-sdk-path --sdk macosx)"
+        echo "iPhoneOS SDK: $(xcrun --show-sdk-path --sdk iphoneos)"
+
+    - name: Check iOS SDK compatibility
+      run: |
+        dotnet workload list
+        echo "---"
+        ls /Users/runner/.dotnet/packs/ | grep iOS
+
+    - name: Import Certificate
+      env:
+        CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+        CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+      run: |
+        echo "$CERTIFICATE_BASE64" | base64 --decode > certificate.p12
+        security create-keychain -p "temppass" build.keychain
+        security import certificate.p12 -k build.keychain -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+        security list-keychains -s build.keychain
+        security default-keychain -s build.keychain
+        security unlock-keychain -p "temppass" build.keychain
+        security set-key-partition-list -S apple-tool:,apple: -s -k "temppass" build.keychain
+
+    - name: Import Provisioning Profile
+      env:
+        PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+      run: |
+        mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+        echo "$PROFILE_BASE64" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/profile.mobileprovision
+
+    - name: Build and Publish
+      run: |
+        # Resolve the swift lib path dynamically from selected Xcode
+        SWIFT_LIB="$XCODE_PATH/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
+        echo "Swift lib path: $SWIFT_LIB"
+
+        dotnet publish SafetyCheckInApp.csproj \
+          -f net9.0-ios18.0 \
+          -c Release \
+          -p:ArchiveOnBuild=true \
+          -p:RuntimeIdentifier=ios-arm64 \
+          -p:CodesignKey="Apple Distribution: Rusli Lim (27Q7M857RR)" \
+          -p:CodesignProvision="SafetyCheckInApp Distribution" \
+          -p:MtouchExtraArgs="--registrar:static --interpreter -gcc_flags \"-L/usr/lib/swift -L${SWIFT_LIB} -lswiftCompatibilityConcurrency\""
+
+    - name: Find IPA
+      run: |
+        echo "Looking for IPA..."
+        find . -name "*.ipa" -type f 2>/dev/null
+
+    - name: Upload to TestFlight
+      uses: apple-actions/upload-testflight-build@v3
+      with:
+        app-path: 'bin/Release/net9.0-ios18.0/ios-arm64/publish/SafetyCheckInApp.ipa'
+        issuer-id: ${{ secrets.APPSTORE_ISSUER_ID }}
+        api-key-id: ${{ secrets.APPSTORE_KEY_ID }}
+        api-private-key: ${{ secrets.APPSTORE_PRIVATE_KEY }}
